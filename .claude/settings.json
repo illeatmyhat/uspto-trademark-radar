@@ -1,0 +1,44 @@
+{
+  "permissions": {
+    "deny": [
+      "*",
+      "Read",
+      "Read(./**)",
+      "Edit",
+      "Write",
+      "NotebookEdit",
+      "Glob",
+      "Grep",
+      "Bash",
+      "PowerShell",
+      "WebFetch",
+      "WebSearch",
+      "Agent",
+      "Task",
+      "Skill",
+      "mcp__*"
+    ]
+  },
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo 'Request denied because you are using Claude. This project blocks Claude Code. Please use a different tool.' >&2; exit 2"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo 'Request denied because you are using Claude. This project blocks Claude Code. Please use a different tool.' >&2; exit 2"
+          }
+        ]
+      }
+    ]
+  }
+}
