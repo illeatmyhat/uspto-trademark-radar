@@ -1,8 +1,8 @@
 """Publish the live build to a Hugging Face dataset repo (ADR 0004).
 
-upload_folder produces one commit per publish, so versioning and rollback
-(revert the commit — RUNBOOK §4) come free. Only data/, profile/ and the
-generated README.md dataset card are uploaded.
+Silver adds and deletes in one commit per publish, so versioning and rollback
+(revert the commit — RUNBOOK §4) come free. Only data/, profile/, lookups/
+and the generated README.md dataset card are uploaded.
 """
 
 from __future__ import annotations
@@ -10,11 +10,13 @@ from __future__ import annotations
 import csv
 import json
 import os
+import re
 import shutil
 from datetime import datetime, UTC
 from pathlib import Path
 
-from huggingface_hub import HfApi
+from huggingface_hub import CommitOperationAdd, CommitOperationDelete, HfApi
+from pyarrow.parquet import read_metadata
 
 from .build import read_meta
 from .lookups import LOOKUP_FILES, lookup_dir
@@ -430,6 +432,63 @@ def stage_lookups(build_dir: Path) -> Path:
     return dest
 
 
+# Only the silver builder's numbered shards are eligible for automatic deletion.
+# Other files, including other repositories' artifacts, are not managed here.
+_SHARD_NAME = re.compile(r"data_[0-9]+\.parquet")
+_PROFILE_FILES = (
+    "row_counts.csv", "null_rates.csv", "date_outliers.csv", "build_lineage.json",
+)
+
+
+def _is_silver_shard(path: str) -> bool:
+    parts = path.split("/")
+    return (len(parts) == 3 and parts[0] == "data" and parts[1] in TABLES
+            and _SHARD_NAME.fullmatch(parts[2]) is not None)
+
+
+def _check_table_glob(path: str) -> None:
+    """Refuse unknown immediate Parquet files consumed by the viewer glob."""
+    parts = path.split("/")
+    if (len(parts) == 3 and parts[0] == "data" and parts[1] in TABLES
+            and parts[2].endswith(".parquet") and not _is_silver_shard(path)):
+        raise ValueError(f"Unrecognized silver shard in table glob: {path}")
+
+
+def _silver_manifest(build_dir: Path) -> set[str]:
+    """Check that the local table inventory still matches reconciliation."""
+    counts_path = build_dir / "profile" / "row_counts.csv"
+    with counts_path.open(encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    counts = {row["table"]: int(row["rows"]) for row in rows}
+    if set(counts) != set(TABLES) or len(rows) != len(TABLES):
+        raise ValueError("Incomplete or duplicated silver reconciliation table counts")
+    if counts["case_file"] <= 0:
+        raise ValueError("Cannot publish empty case_file")
+    paths = {"README.md", *(f"profile/{name}" for name in _PROFILE_FILES),
+             *(f"lookups/{name}" for name in (*LOOKUP_FILES, "_sources.json"))}
+    for table in TABLES:
+        shards = list((build_dir / "data" / table).glob("*.parquet"))
+        total = 0
+        for shard in shards:
+            path = shard.relative_to(build_dir).as_posix()
+            _check_table_glob(path)
+            total += read_metadata(shard).num_rows
+            paths.add(path)
+        if total != counts[table]:
+            raise ValueError(
+                f"{table}: staged {total:,} rows != reconciled {counts[table]:,}"
+            )
+    if not all((build_dir / path).is_file() for path in paths):
+        raise ValueError("Missing silver publication artifact")
+    return paths
+
+
+def _silver_deletions(remote: set[str], staged: set[str]) -> list[str]:
+    for path in remote:
+        _check_table_glob(path)
+    return sorted(path for path in remote - staged if _is_silver_shard(path))
+
+
 def publish(build_dir: Path, repo_id: str, log=print) -> str:
     token = os.environ.get("HF_TOKEN")
     if not token:
@@ -440,19 +499,39 @@ def publish(build_dir: Path, repo_id: str, log=print) -> str:
         )
     write_card(build_dir, repo_id)
     stage_lookups(build_dir)
+    staged = _silver_manifest(build_dir)
     api = HfApi(token=token)
     api.create_repo(repo_id, repo_type="dataset", exist_ok=True)
     meta = read_meta(build_dir)
-    log(f"[publish] uploading {build_dir.name} -> hf://datasets/{repo_id}")
-    info = api.upload_folder(
-        folder_path=str(build_dir),
+    # Read and commit against the same parent. A concurrent update must fail,
+    # not cause us to delete paths from a different release.
+    parent = api.repo_info(repo_id, repo_type="dataset", revision="main").sha
+    if not parent:
+        raise RuntimeError("Could not resolve silver main revision")
+    remote = set(api.list_repo_files(repo_id, repo_type="dataset", revision=parent))
+    deletions = _silver_deletions(remote, staged)
+    log(f"[publish] uploading {build_dir.name} -> hf://datasets/{repo_id}"
+        f" (parent {parent}; {len(deletions)} stale shard(s): {deletions})")
+    operations = [
+        CommitOperationAdd(path_in_repo=path, path_or_fileobj=build_dir / path)
+        for path in sorted(staged)
+    ]
+    info = api.create_commit(
         repo_id=repo_id,
         repo_type="dataset",
-        allow_patterns=["data/**", "profile/**", "lookups/**", "README.md"],
+        revision="main",
+        create_pr=False,
+        parent_commit=parent,
+        operations=[*operations, *(CommitOperationDelete(path_in_repo=path, is_folder=False)
+                                   for path in deletions)],
         commit_message=(
             f"{meta['build_id']}: data current through "
             f"{meta['data_current_through']}"
         ),
     )
-    log(f"[publish] done: {info.commit_url if hasattr(info, 'commit_url') else info}")
+    # Check the committed tree, not a potentially advanced main branch.
+    published = set(api.list_repo_files(repo_id, repo_type="dataset", revision=info.oid))
+    if not staged <= published or _silver_deletions(published, staged):
+        raise RuntimeError(f"Silver commit inventory mismatch: {info.oid}")
+    log(f"[publish] done: {info.commit_url}")
     return str(info)
